@@ -52,14 +52,23 @@ func changeTunnel(_ action: TunnelAction, status: () -> TunnelStatus, monitor: R
         // Clears monitors left behind by earlier sessions, but only when the tunnel is known to be
         // stopped: up fails on a running tunnel, which would lose its routes and DNS.
         if status() == .stopped { monitor.stop() }
-        return run("up")
+        return connect(status: status, monitor: monitor, run: run)
     case .down:
         return disconnect(status: status, monitor: monitor, run: run).result
     case .reconnect:
         let (disconnected, stopped) = disconnect(status: status, monitor: monitor, run: run)
         guard stopped else { return disconnected }
-        return run("up")
+        return connect(status: status, monitor: monitor, run: run)
     }
+}
+
+private func connect(status: () -> TunnelStatus, monitor: RouteMonitorControl,
+                     run: (String) -> CommandResult) -> CommandResult {
+    let result = run("up")
+    // wg-quick starts the monitor before PostUp hooks, and a failing hook tears the tunnel down
+    // without stopping it.
+    if result.code != 0 && status() == .stopped { monitor.stop() }
+    return result
 }
 
 private func disconnect(status: () -> TunnelStatus, monitor: RouteMonitorControl,

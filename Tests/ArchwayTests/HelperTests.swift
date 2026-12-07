@@ -34,6 +34,17 @@ final class HelperTests: XCTestCase {
         }
     }
 
+    func testFailedConnectStopsMonitorWhenTunnelIsStopped() {
+        for (action, expected) in [(TunnelAction.up, ["stop", "up", "stop"]), (.reconnect, ["down", "stop", "up", "stop"])] {
+            let log = Log()
+            let result = log.change(action, status: .stopped) { command in
+                CommandResult(code: command == "up" ? 1 : 0, output: command)
+            }
+            XCTAssertEqual(log.entries, expected)
+            XCTAssertEqual(result.output, "up")
+        }
+    }
+
     func testConnectClearsLeftoverMonitorsOnlyWhenTunnelIsStopped() {
         for (status, expected) in [(TunnelStatus.stopped, ["stop", "up"]), (.running("utun42"), ["up"]), (.unknown, ["up"])] {
             let log = Log()
