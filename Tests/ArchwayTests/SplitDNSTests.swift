@@ -106,8 +106,8 @@ final class SplitDNSTests: XCTestCase {
                         try? String(contentsOfFile: resolver, encoding: .utf8))
             return CommandResult(code: 0, output: "")
         }
-        // Not yet installed while wg-quick resolves the peer endpoints.
-        XCTAssertNotEqual(received?.resolver, "# Managed by Archway for tunnel aws-prd\nnameserver 10.1.0.2\n")
+        // Neither the stale resolver nor the new one is in place while wg-quick resolves peer endpoints.
+        XCTAssertNil(received?.resolver)
         XCTAssertEqual(up.code, 0)
         XCTAssertEqual(received?.path, runtime.appendingPathComponent("aws-prd.conf").path)
         XCTAssertEqual(received?.contents, "[Interface]\n")
