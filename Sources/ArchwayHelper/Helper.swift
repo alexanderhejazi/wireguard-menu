@@ -111,6 +111,7 @@ struct RouteMonitor: RouteMonitorControl {
         // A monitor stuck past the wait must still not outlive its tunnel, nor its cleanup commands.
         if !waitBriefly({ pids(["-f", pattern]).isEmpty }) {
             let remaining = pids(["-f", pattern])
+            signal("STOP", remaining)
             signal("KILL", remaining.union(pids(["-P", remaining.joined(separator: ","), "-f", "."])))
         }
     }
