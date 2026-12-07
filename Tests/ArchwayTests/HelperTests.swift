@@ -4,47 +4,40 @@ import WireGuardCore
 @testable import ArchwayHelper
 
 final class HelperTests: XCTestCase {
-    func testReconnectFreezesMonitorThroughDisconnectAndStopsItBeforeConnecting() {
+    func testReconnectStopsMonitorAfterDisconnectingAndReturnsConnectResult() {
         let log = Log()
-        let result = log.change(.reconnect, status: [.stopped]) { command in
+        let result = log.change(.reconnect, status: .running("utun42")) { command in
             CommandResult(code: command == "down" ? 0 : 1, output: command)
         }
-        XCTAssertEqual(log.entries, ["freeze", "down", "stop", "up"])
+        XCTAssertEqual(log.entries, ["down", "stop", "up"])
         XCTAssertEqual(result.code, 1)
         XCTAssertEqual(result.output, "up")
     }
 
     func testReconnectConnectsWhenTunnelHasAlreadyStopped() {
         let log = Log()
-        let result = log.change(.reconnect, status: [.stopped]) { command in
+        let result = log.change(.reconnect, status: .stopped) { command in
             CommandResult(code: command == "down" ? 1 : 0, output: command)
         }
-        XCTAssertEqual(log.entries, ["freeze", "down", "stop", "up"])
+        XCTAssertEqual(log.entries, ["down", "stop", "up"])
         XCTAssertEqual(result.code, 0)
     }
 
-    func testFailedDisconnectResumesMonitorOfRunningTunnel() {
+    func testFailedDisconnectLeavesMonitorUnlessTunnelIsStopped() {
         for action in [TunnelAction.down, .reconnect] {
-            let log = Log()
-            let result = log.change(action, status: [.running("utun42")]) { _ in
-                CommandResult(code: 1, output: "Disconnect failed")
+            for status in [TunnelStatus.running("utun42"), .unknown] {
+                let log = Log()
+                let result = log.change(action, status: status) { _ in CommandResult(code: 1, output: "Disconnect failed") }
+                XCTAssertEqual(log.entries, ["down"])
+                XCTAssertEqual(result.output, "Disconnect failed")
             }
-            XCTAssertEqual(log.entries, ["freeze", "down", "resume"])
-            XCTAssertEqual(result.output, "Disconnect failed")
         }
     }
 
-    func testReconnectDoesNotConnectWhenStatusIsUnknownAfterFailedDisconnect() {
-        let log = Log()
-        let result = log.change(.reconnect, status: [.unknown]) { _ in CommandResult(code: 1, output: "Disconnect failed") }
-        XCTAssertEqual(log.entries, ["freeze", "down", "stop"])
-        XCTAssertEqual(result.code, 1)
-    }
-
-    func testConnectClearsLeftoverMonitorsOnlyWhenTunnelIsNotRunning() {
-        for (status, expected) in [(TunnelStatus.stopped, ["stop", "up"]), (.running("utun42"), ["up"])] {
+    func testConnectClearsLeftoverMonitorsOnlyWhenTunnelIsStopped() {
+        for (status, expected) in [(TunnelStatus.stopped, ["stop", "up"]), (.running("utun42"), ["up"]), (.unknown, ["up"])] {
             let log = Log()
-            _ = log.change(.up, status: [status]) { CommandResult(code: 0, output: $0) }
+            _ = log.change(.up, status: status) { CommandResult(code: 0, output: $0) }
             XCTAssertEqual(log.entries, expected)
         }
     }
@@ -101,19 +94,13 @@ final class HelperTests: XCTestCase {
         XCTAssertTrue(monitors.dropFirst().allSatisfy(\.isRunning))
     }
 
-    /// Records monitor control and wg-quick commands in order; status answers come from a queue
-    /// whose last value repeats.
+    /// Records monitor stops and wg-quick commands in order.
     private final class Log: RouteMonitorControl {
         var entries: [String] = []
-        func freeze() { entries.append("freeze") }
-        func resume() { entries.append("resume") }
         func stop() { entries.append("stop") }
 
-        func change(_ action: TunnelAction, status: [TunnelStatus],
-                    run: (String) -> CommandResult) -> CommandResult {
-            var statuses = status
-            return changeTunnel(action, status: { statuses.count > 1 ? statuses.removeFirst() : statuses[0] },
-                                monitor: self) { command in
+        func change(_ action: TunnelAction, status: TunnelStatus, run: (String) -> CommandResult) -> CommandResult {
+            changeTunnel(action, status: { status }, monitor: self) { command in
                 entries.append(command)
                 return run(command)
             }

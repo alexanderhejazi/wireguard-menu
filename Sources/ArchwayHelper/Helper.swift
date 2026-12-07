@@ -42,8 +42,6 @@ final class HelperSession: NSObject, WireGuardHelperProtocol {
 }
 
 protocol RouteMonitorControl {
-    func freeze()
-    func resume()
     func stop()
 }
 
@@ -51,28 +49,27 @@ func changeTunnel(_ action: TunnelAction, status: () -> TunnelStatus, monitor: R
                   run: (String) -> CommandResult) -> CommandResult {
     switch action {
     case .up:
-        // Clears monitors left behind by earlier sessions. Skipped while the tunnel runs,
-        // because up then fails and the live tunnel would lose its routes and DNS.
-        if !status().isRunning { monitor.stop() }
+        // Clears monitors left behind by earlier sessions, but only when the tunnel is known to be
+        // stopped: up fails on a running tunnel, which would lose its routes and DNS.
+        if status() == .stopped { monitor.stop() }
         return run("up")
     case .down:
-        return disconnect(status: status, monitor: monitor, run: run)
+        return disconnect(status: status, monitor: monitor, run: run).result
     case .reconnect:
-        let disconnected = disconnect(status: status, monitor: monitor, run: run)
-        // wg-quick down also fails when the tunnel has already disappeared.
-        guard disconnected.code == 0 || status() == .stopped else { return disconnected }
+        let (disconnected, stopped) = disconnect(status: status, monitor: monitor, run: run)
+        guard stopped else { return disconnected }
         return run("up")
     }
 }
 
 private func disconnect(status: () -> TunnelStatus, monitor: RouteMonitorControl,
-                        run: (String) -> CommandResult) -> CommandResult {
-    // Frozen, the monitor keeps the routes and DNS that PreDown hooks may need, and cannot start
-    // its own cleanup halfway through teardown.
-    monitor.freeze()
+                        run: (String) -> CommandResult) -> (result: CommandResult, stopped: Bool) {
+    // The monitor keeps running through down, as wg-quick expects, so hooks see the usual routes and DNS.
     let result = run("down")
-    if status().isRunning { monitor.resume() } else { monitor.stop() }
-    return result
+    // wg-quick down also fails when the tunnel has already disappeared.
+    let stopped = result.code == 0 || status() == .stopped
+    if stopped { monitor.stop() }
+    return (result, stopped)
 }
 
 /// The route monitor that `wg-quick up` backgrounds for one configuration.
@@ -81,6 +78,7 @@ private func disconnect(status: () -> TunnelStatus, monitor: RouteMonitorControl
 /// stops it. On a quick reconnect the next tunnel can get the same utun name first, so the old
 /// monitor survives and keeps rewriting DNS. TERM, not KILL, lets its trap remove its routes and
 /// restore DNS; waiting keeps that cleanup from hitting the next tunnel on the same utun name.
+/// If the monitor is already in its own exit cleanup, TERM makes bash run the full cleanup again.
 struct RouteMonitor: RouteMonitorControl {
     let pattern: String
 
@@ -91,13 +89,13 @@ struct RouteMonitor: RouteMonitorControl {
             .map { special.contains($0) ? "\\\($0)" : String($0) }.joined() + "$"
     }
 
-    /// Stops the monitor and its subshells from starting new route or DNS commands.
-    func freeze() { _ = frozen() }
-
-    func resume() { signal("CONT", pids(["-f", pattern])) }
-
     func stop() {
-        let monitors = frozen()
+        // Freezes the monitor and its subshells so they start no new route or DNS commands.
+        let selected = pids(["-f", pattern])
+        signal("STOP", selected)
+        // A selected subshell may have exec'd another command, such as netstat, before the signal.
+        let monitors = pids(["-f", pattern])
+        signal("CONT", selected.subtracting(monitors))
         guard !monitors.isEmpty else { return }
         let parents = monitors.joined(separator: ",")
         let listeners = pids(["-P", parents, "-f", "^route -n monitor$"])
@@ -110,17 +108,11 @@ struct RouteMonitor: RouteMonitorControl {
         signal("TERM", listeners)
         signal("TERM", monitors)
         signal("CONT", monitors)
-        // A monitor stuck past the wait must still not outlive its tunnel.
-        if !waitBriefly({ pids(["-f", pattern]).isEmpty }) { signal("KILL", pids(["-f", pattern])) }
-    }
-
-    private func frozen() -> Set<String> {
-        let selected = pids(["-f", pattern])
-        signal("STOP", selected)
-        // A selected subshell may have exec'd another command, such as netstat, before the signal.
-        let monitors = pids(["-f", pattern])
-        signal("CONT", selected.subtracting(monitors))
-        return monitors
+        // A monitor stuck past the wait must still not outlive its tunnel, nor its cleanup commands.
+        if !waitBriefly({ pids(["-f", pattern]).isEmpty }) {
+            let remaining = pids(["-f", pattern])
+            signal("KILL", remaining.union(pids(["-P", remaining.joined(separator: ","), "-f", "."])))
+        }
     }
 
     private func pids(_ arguments: [String]) -> Set<String> {
