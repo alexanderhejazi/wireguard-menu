@@ -34,19 +34,112 @@ final class HelperSession: NSObject, WireGuardHelperProtocol {
                     "HOME=/var/root", executable, command, path
                 ])
             }
-            let result = action == .reconnect
-                ? reconnectTunnel(status: { Tunnel(path: path).status() }, run: run)
-                : run(action.rawValue)
+            let result = changeTunnel(action, status: { Tunnel(path: path).status() },
+                                      monitor: RouteMonitor(executable: executable, path: path), run: run)
             reply(result.code, result.output)
         }
     }
 }
 
-func reconnectTunnel(status: () -> TunnelStatus, run: (String) -> CommandResult) -> CommandResult {
-    let disconnected = run("down")
+protocol RouteMonitorControl {
+    func stop()
+}
+
+func changeTunnel(_ action: TunnelAction, status: () -> TunnelStatus, monitor: RouteMonitorControl,
+                  run: (String) -> CommandResult) -> CommandResult {
+    switch action {
+    case .up:
+        // Clears monitors left behind by earlier sessions, but only when the tunnel is known to be
+        // stopped: up fails on a running tunnel, which would lose its routes and DNS.
+        if status() == .stopped { monitor.stop() }
+        return connect(status: status, monitor: monitor, run: run)
+    case .down:
+        return disconnect(status: status, monitor: monitor, run: run).result
+    case .reconnect:
+        let (disconnected, stopped) = disconnect(status: status, monitor: monitor, run: run)
+        guard stopped else { return disconnected }
+        return connect(status: status, monitor: monitor, run: run)
+    }
+}
+
+private func connect(status: () -> TunnelStatus, monitor: RouteMonitorControl,
+                     run: (String) -> CommandResult) -> CommandResult {
+    let result = run("up")
+    // wg-quick starts the monitor before PostUp hooks, and a failing hook tears the tunnel down
+    // without stopping it.
+    if result.code != 0 && status() == .stopped { monitor.stop() }
+    return result
+}
+
+private func disconnect(status: () -> TunnelStatus, monitor: RouteMonitorControl,
+                        run: (String) -> CommandResult) -> (result: CommandResult, stopped: Bool) {
+    // The monitor keeps running through down, as wg-quick expects, so hooks see the usual routes and DNS.
+    let result = run("down")
     // wg-quick down also fails when the tunnel has already disappeared.
-    guard disconnected.code == 0 || status() == .stopped else { return disconnected }
-    return run("up")
+    let stopped = result.code == 0 || status() == .stopped
+    if stopped { monitor.stop() }
+    return (result, stopped)
+}
+
+/// The route monitor that `wg-quick up` backgrounds for one configuration.
+///
+/// The monitor only exits once it notices its utun interface is gone, and `wg-quick down` never
+/// stops it. On a quick reconnect the next tunnel can get the same utun name first, so the old
+/// monitor survives and keeps rewriting DNS. TERM, not KILL, lets its trap remove its routes and
+/// restore DNS; waiting keeps that cleanup from hitting the next tunnel on the same utun name.
+/// If the monitor is already in its own exit cleanup, TERM makes bash run the full cleanup again.
+struct RouteMonitor: RouteMonitorControl {
+    let pattern: String
+
+    init(executable: String, path: String) {
+        // pkill -f matches a POSIX extended regex against the space-joined arguments.
+        let special = Set("\\^$.|?*+([{".unicodeScalars)
+        pattern = (executable + " up " + path).unicodeScalars
+            .map { special.contains($0) ? "\\\($0)" : String($0) }.joined() + "$"
+    }
+
+    func stop() {
+        // Freezes the monitor and its subshells so they start no new route or DNS commands.
+        let selected = pids(["-f", pattern])
+        signal("STOP", selected)
+        // A selected subshell may have exec'd another command, such as netstat, before the signal.
+        let monitors = pids(["-f", pattern])
+        signal("CONT", selected.subtracting(monitors))
+        guard !monitors.isEmpty else { return }
+        let parents = monitors.joined(separator: ",")
+        let listeners = pids(["-P", parents, "-f", "^route -n monitor$"])
+        // A networksetup already running would otherwise finish after the trap restores DNS, so
+        // wait for it, and kill one stuck past the wait.
+        // `-f .` skips zombies, which the frozen parents cannot reap yet.
+        let running = { pids(["-P", parents, "-f", "."]).subtracting(monitors).subtracting(listeners) }
+        if !waitBriefly({ running().isEmpty }) { signal("KILL", running()) }
+        // The listener would otherwise outlive the monitor, which only stops it on a normal exit.
+        signal("TERM", listeners)
+        signal("TERM", monitors)
+        signal("CONT", monitors)
+        // A monitor stuck past the wait must still not outlive its tunnel, nor its cleanup commands.
+        if !waitBriefly({ pids(["-f", pattern]).isEmpty }) {
+            let remaining = pids(["-f", pattern])
+            signal("STOP", remaining)
+            signal("KILL", remaining.union(pids(["-P", remaining.joined(separator: ","), "-f", "."])))
+        }
+    }
+
+    private func pids(_ arguments: [String]) -> Set<String> {
+        Set(runCommand("/usr/bin/pgrep", arguments: arguments).output.split(whereSeparator: \.isNewline).map(String.init))
+    }
+
+    private func signal(_ name: String, _ pids: Set<String>) {
+        if !pids.isEmpty { _ = runCommand("/bin/kill", arguments: ["-" + name] + pids) }
+    }
+}
+
+private func waitBriefly(_ condition: () -> Bool) -> Bool {
+    for _ in 0..<100 {
+        if condition() { return true }
+        usleep(100_000)
+    }
+    return condition()
 }
 
 final class HelperDelegate: NSObject, NSXPCListenerDelegate {
