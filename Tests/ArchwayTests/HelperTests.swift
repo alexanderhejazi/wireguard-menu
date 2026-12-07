@@ -45,12 +45,18 @@ final class HelperTests: XCTestCase {
         let configurations = directory.appendingPathComponent("Application Support")
         try FileManager.default.createDirectory(at: configurations, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        // Stands in for wg-quick's monitor: a bash process whose TERM trap does the cleanup.
+        // Stands in for wg-quick's monitor: a TERM trap that restores DNS, a route listener, and
+        // DNS writes still running in a child when the signal arrives.
         let executable = directory.appendingPathComponent("wg-quick").path
         try """
-            trap 'touch "$2.cleaned"; exit 0' TERM
+            trap 'echo restored >> "$2.dns"; exit 0' TERM
+            exec 19< <(exec route -n monitor)
+            echo $! > "$2.listener"
             touch "$2.started"
-            while true; do sleep 0.1; done
+            while true; do
+                sh -c 'sleep 1; echo tunnel >> "$1"' sh "$2.dns" &
+                wait $!
+            done
             """.write(toFile: executable, atomically: true, encoding: .utf8)
         let path = configurations.appendingPathComponent("office.conf").path
         let others = ["officeXconf", "office.conf.old"].map { configurations.appendingPathComponent($0).path }
@@ -61,20 +67,36 @@ final class HelperTests: XCTestCase {
             try process.run()
             return process
         }
-        defer { monitors.forEach { $0.terminate(); $0.waitUntilExit() } }
+        let listener = { (configuration: String) in
+            Int32((try? String(contentsOfFile: configuration + ".listener", encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+        }
+        defer {
+            for (monitor, configuration) in zip(monitors, [path] + others) {
+                monitor.terminate()
+                monitor.waitUntilExit()
+                if listener(configuration) > 0 { kill(listener(configuration), SIGTERM) }
+            }
+        }
         for configuration in [path] + others {
             XCTAssertTrue(eventually { FileManager.default.fileExists(atPath: configuration + ".started") })
         }
 
         stopRouteMonitors(executable: executable, path: path)
 
-        XCTAssertTrue(FileManager.default.fileExists(atPath: path + ".cleaned"))
         XCTAssertTrue(eventually { !monitors[0].isRunning })
+        usleep(1_000_000) // Lets a write that escaped the drain land.
+        let dns = try String(contentsOfFile: path + ".dns", encoding: .utf8)
+        XCTAssertEqual(dns.split(separator: "\n").last, "restored")
+        XCTAssertTrue(eventually { kill(listener(path), 0) != 0 })
         XCTAssertTrue(monitors.dropFirst().allSatisfy(\.isRunning))
     }
 
     private func eventually(_ condition: () -> Bool) -> Bool {
-        for _ in 0..<50 where !condition() { usleep(100_000) }
+        for _ in 0..<50 {
+            if condition() { return true }
+            usleep(100_000)
+        }
         return condition()
     }
 
