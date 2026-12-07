@@ -4,39 +4,48 @@ import WireGuardCore
 @testable import ArchwayHelper
 
 final class HelperTests: XCTestCase {
-    func testReconnectStopsRouteMonitorsBeforeDisconnectingAndReturnsConnectResult() {
-        var commands: [String] = []
-        let result = reconnectTunnel(status: { .running("utun42") }, stopRouteMonitors: { commands.append("stop") }) { command in
-            commands.append(command)
-            return command == "down"
-                ? CommandResult(code: 0, output: "Disconnected")
-                : CommandResult(code: 1, output: "Connection failed")
+    func testReconnectFreezesMonitorThroughDisconnectAndStopsItBeforeConnecting() {
+        let log = Log()
+        let result = log.change(.reconnect, status: [.stopped]) { command in
+            CommandResult(code: command == "down" ? 0 : 1, output: command)
         }
-        XCTAssertEqual(commands, ["stop", "down", "up"])
+        XCTAssertEqual(log.entries, ["freeze", "down", "stop", "up"])
         XCTAssertEqual(result.code, 1)
-        XCTAssertEqual(result.output, "Connection failed")
+        XCTAssertEqual(result.output, "up")
     }
 
     func testReconnectConnectsWhenTunnelHasAlreadyStopped() {
-        var commands: [String] = []
-        let result = reconnectTunnel(status: { .stopped }, stopRouteMonitors: {}) { command in
-            commands.append(command)
-            return CommandResult(code: command == "down" ? 1 : 0, output: command)
+        let log = Log()
+        let result = log.change(.reconnect, status: [.stopped]) { command in
+            CommandResult(code: command == "down" ? 1 : 0, output: command)
         }
-        XCTAssertEqual(commands, ["down", "up"])
+        XCTAssertEqual(log.entries, ["freeze", "down", "stop", "up"])
         XCTAssertEqual(result.code, 0)
     }
 
-    func testReconnectStopsOnDisconnectFailureUnlessTunnelIsStopped() {
-        for status in [TunnelStatus.running("utun42"), .unknown] {
-            var commands: [String] = []
-            let result = reconnectTunnel(status: { status }, stopRouteMonitors: {}) { command in
-                commands.append(command)
-                return CommandResult(code: 1, output: "Disconnect failed")
+    func testFailedDisconnectResumesMonitorOfRunningTunnel() {
+        for action in [TunnelAction.down, .reconnect] {
+            let log = Log()
+            let result = log.change(action, status: [.running("utun42")]) { _ in
+                CommandResult(code: 1, output: "Disconnect failed")
             }
-            XCTAssertEqual(commands, ["down"])
-            XCTAssertEqual(result.code, 1)
+            XCTAssertEqual(log.entries, ["freeze", "down", "resume"])
             XCTAssertEqual(result.output, "Disconnect failed")
+        }
+    }
+
+    func testReconnectDoesNotConnectWhenStatusIsUnknownAfterFailedDisconnect() {
+        let log = Log()
+        let result = log.change(.reconnect, status: [.unknown]) { _ in CommandResult(code: 1, output: "Disconnect failed") }
+        XCTAssertEqual(log.entries, ["freeze", "down", "stop"])
+        XCTAssertEqual(result.code, 1)
+    }
+
+    func testConnectClearsLeftoverMonitorsOnlyWhenTunnelIsNotRunning() {
+        for (status, expected) in [(TunnelStatus.stopped, ["stop", "up"]), (.running("utun42"), ["up"])] {
+            let log = Log()
+            _ = log.change(.up, status: [status]) { CommandResult(code: 0, output: $0) }
+            XCTAssertEqual(log.entries, expected)
         }
     }
 
@@ -82,7 +91,7 @@ final class HelperTests: XCTestCase {
             XCTAssertTrue(eventually { FileManager.default.fileExists(atPath: configuration + ".started") })
         }
 
-        stopRouteMonitors(executable: executable, path: path)
+        RouteMonitor(executable: executable, path: path).stop()
 
         XCTAssertTrue(eventually { !monitors[0].isRunning })
         usleep(1_000_000) // Lets a write that escaped the drain land.
@@ -90,6 +99,25 @@ final class HelperTests: XCTestCase {
         XCTAssertEqual(dns.split(separator: "\n").last, "restored")
         XCTAssertTrue(eventually { kill(listener(path), 0) != 0 })
         XCTAssertTrue(monitors.dropFirst().allSatisfy(\.isRunning))
+    }
+
+    /// Records monitor control and wg-quick commands in order; status answers come from a queue
+    /// whose last value repeats.
+    private final class Log: RouteMonitorControl {
+        var entries: [String] = []
+        func freeze() { entries.append("freeze") }
+        func resume() { entries.append("resume") }
+        func stop() { entries.append("stop") }
+
+        func change(_ action: TunnelAction, status: [TunnelStatus],
+                    run: (String) -> CommandResult) -> CommandResult {
+            var statuses = status
+            return changeTunnel(action, status: { statuses.count > 1 ? statuses.removeFirst() : statuses[0] },
+                                monitor: self) { command in
+                entries.append(command)
+                return run(command)
+            }
+        }
     }
 
     private func eventually(_ condition: () -> Bool) -> Bool {
