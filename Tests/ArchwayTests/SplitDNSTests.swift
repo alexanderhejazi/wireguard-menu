@@ -17,7 +17,7 @@ final class SplitDNSTests: XCTestCase {
         AllowedIPs = 10.1.0.0/16
         """
         let (sanitized, dns) = extractDNS(from: configuration)
-        XCTAssertEqual(dns, SplitDNS(servers: ["10.1.0.2", "fd00::53"], domains: ["prd.example.dev", "corp.example"]))
+        XCTAssertEqual(dns, SplitDNS(servers: ["prd.example.dev": ["10.1.0.2"], "corp.example": ["fd00::53"]]))
         XCTAssertEqual(sanitized, """
         [Interface]
         Address = 10.45.0.3/32
@@ -30,8 +30,24 @@ final class SplitDNSTests: XCTestCase {
     }
 
     func testUnsafeValuesAreDropped() {
-        let (_, dns) = extractDNS(from: "[Interface]\nDNS = 10.1.0.999, ../../etc/hosts, a/b, ok-domain\n")
-        XCTAssertEqual(dns, SplitDNS(servers: [], domains: ["ok-domain"]))
+        let (_, dns) = extractDNS(from: "[Interface]\nDNS = 10.1.0.999, 10.1.0.2, ../../etc/hosts, a/b, ok-domain\n")
+        XCTAssertEqual(dns, SplitDNS(servers: ["ok-domain": ["10.1.0.2"]]))
+    }
+
+    func testServersAnswerOnlyForDomainsOnTheirOwnLine() {
+        let (_, dns) = extractDNS(from: """
+            [Interface]
+            DNS = 10.1.0.2, prd.example.dev
+            DNS = 10.2.0.2, stg.example.dev
+            DNS = 10.3.0.2
+            """)
+        XCTAssertEqual(dns, SplitDNS(servers: ["prd.example.dev": ["10.1.0.2"], "stg.example.dev": ["10.2.0.2"]]))
+    }
+
+    func testCRLFConfigurationsLoseTheirDNSLines() {
+        let (sanitized, dns) = extractDNS(from: "[Interface]\r\nDNS = 10.1.0.2, prd.example.dev\r\nAddress = 10.45.0.3/32\r\n")
+        XCTAssertEqual(sanitized, "[Interface]\nAddress = 10.45.0.3/32\n")
+        XCTAssertEqual(dns, SplitDNS(servers: ["prd.example.dev": ["10.1.0.2"]]))
     }
 
     func testResolversAreScopedToTunnelAndLeaveOtherFilesAlone() throws {
@@ -41,14 +57,19 @@ final class SplitDNSTests: XCTestCase {
         try "nameserver 127.0.0.1".write(to: directory.appendingPathComponent("test"), atomically: true, encoding: .utf8)
         let resolvers = ResolverFiles(directory: directory)
 
-        resolvers.install(SplitDNS(servers: ["10.1.0.2"], domains: ["prd.example.dev", "test"]), tunnel: "aws-prd")
-        resolvers.install(SplitDNS(servers: ["10.44.0.1"], domains: ["prd.example.dev", "stg.example.dev"]), tunnel: "aws-stg")
-        resolvers.install(SplitDNS(servers: ["10.44.0.1"], domains: []), tunnel: "no-domain")
+        try FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("dangling.example"),
+                                                   withDestinationURL: directory.appendingPathComponent("missing"))
+        resolvers.install(SplitDNS(servers: ["prd.example.dev": ["10.1.0.2"], "test": ["10.1.0.2"],
+                                             "dangling.example": ["10.1.0.2"]]), tunnel: "aws-prd")
+        resolvers.install(SplitDNS(servers: ["prd.example.dev": ["10.44.0.1"], "stg.example.dev": ["10.44.0.1"]]),
+                          tunnel: "aws-stg")
+        resolvers.install(SplitDNS(), tunnel: "no-domain")
 
         let read = { (name: String) in try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8) }
         XCTAssertEqual(read("prd.example.dev"), "# Managed by Archway for tunnel aws-prd\nnameserver 10.1.0.2\n")
         XCTAssertEqual(read("stg.example.dev"), "# Managed by Archway for tunnel aws-stg\nnameserver 10.44.0.1\n")
         XCTAssertEqual(read("test"), "nameserver 127.0.0.1")
+        XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: directory.appendingPathComponent("dangling.example").path))
 
         resolvers.remove(tunnel: "aws-prd")
         XCTAssertNil(read("prd.example.dev"))
@@ -72,12 +93,18 @@ final class SplitDNSTests: XCTestCase {
         let resolvers = ResolverFiles(directory: resolverDirectory)
         let resolver = resolverDirectory.appendingPathComponent("prd.example.dev").path
 
-        var received: (path: String, contents: String?, permissions: Int?)?
-        let up = runWGQuick("up", path: path, runtimeDirectory: runtime, resolvers: resolvers) { copy in
+        // A stopped tunnel's leftover resolver for the same domain must not block this one.
+        resolvers.install(SplitDNS(servers: ["prd.example.dev": ["10.9.9.9"]]), tunnel: "old-prd")
+        var received: (path: String, contents: String?, permissions: Int?, resolver: String?)?
+        let up = runWGQuick("up", path: path, runtimeDirectory: runtime, resolvers: resolvers,
+                            status: { $0.name == "aws-prd" ? .running("utun4") : .stopped }) { copy in
             received = (copy, try? String(contentsOfFile: copy, encoding: .utf8),
-                        (try? FileManager.default.attributesOfItem(atPath: copy))?[.posixPermissions] as? Int)
+                        (try? FileManager.default.attributesOfItem(atPath: copy))?[.posixPermissions] as? Int,
+                        try? String(contentsOfFile: resolver, encoding: .utf8))
             return CommandResult(code: 0, output: "")
         }
+        // Installed before wg-quick runs, so PostUp hooks can resolve the tunnel's domains.
+        XCTAssertEqual(received?.resolver, "# Managed by Archway for tunnel aws-prd\nnameserver 10.1.0.2\n")
         XCTAssertEqual(up.code, 0)
         XCTAssertEqual(received?.path, runtime.appendingPathComponent("aws-prd.conf").path)
         XCTAssertEqual(received?.contents, "[Interface]\n")
@@ -90,6 +117,10 @@ final class SplitDNSTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: resolver))
         _ = runWGQuick("down", path: path, runtimeDirectory: runtime, resolvers: resolvers,
                        status: { _ in .stopped }) { _ in CommandResult(code: 1, output: "") }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: resolver))
+
+        _ = runWGQuick("up", path: path, runtimeDirectory: runtime, resolvers: resolvers,
+                       status: { _ in .stopped }) { _ in CommandResult(code: 1, output: "PostUp failed") }
         XCTAssertFalse(FileManager.default.fileExists(atPath: resolver))
     }
 }

@@ -55,7 +55,7 @@ final class HelperTests: XCTestCase {
 
     func testStoppingRouteMonitorsTerminatesOnlyThatConfigurationsMonitor() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let configurations = directory.appendingPathComponent("Application Support")
+        let configurations = directory.appendingPathComponent("Application Support (old)")
         try FileManager.default.createDirectory(at: configurations, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         // Stands in for wg-quick's monitor: a TERM trap that restores DNS, a route listener, and

@@ -8,14 +8,15 @@ struct ResolverFiles: Sendable {
 
     func install(_ dns: SplitDNS, tunnel: String) {
         remove(tunnel: tunnel)
-        guard !dns.servers.isEmpty, !dns.domains.isEmpty else { return }
+        guard !dns.servers.isEmpty else { return }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o755])
-        let contents = Self.marker + tunnel + "\n" + dns.servers.map { "nameserver \($0)\n" }.joined()
-        for domain in dns.domains {
+        for (domain, servers) in dns.servers {
             let file = directory.appendingPathComponent(domain)
-            // Leave resolvers created by other tools or tunnels alone.
-            guard !FileManager.default.fileExists(atPath: file.path) else { continue }
+            // Leave resolvers created by other tools or tunnels alone, including dangling symlinks,
+            // which fileExists would follow.
+            guard (try? FileManager.default.attributesOfItem(atPath: file.path)) == nil else { continue }
+            let contents = Self.marker + tunnel + "\n" + servers.map { "nameserver \($0)\n" }.joined()
             try? contents.write(to: file, atomically: true, encoding: .utf8)
             try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
         }
