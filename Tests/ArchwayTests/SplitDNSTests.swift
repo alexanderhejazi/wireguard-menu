@@ -70,9 +70,12 @@ final class SplitDNSTests: XCTestCase {
         XCTAssertEqual(read("stg.example.dev"), "# Managed by Archway for tunnel aws-stg\nnameserver 10.44.0.1\n")
         XCTAssertEqual(read("test"), "nameserver 127.0.0.1")
         XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: directory.appendingPathComponent("dangling.example").path))
+        let alias = directory.appendingPathComponent("alias.example")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: directory.appendingPathComponent("prd.example.dev"))
 
         resolvers.remove(tunnel: "aws-prd")
         XCTAssertNil(read("prd.example.dev"))
+        XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: alias.path))
         XCTAssertNotNil(read("stg.example.dev"))
 
         resolvers.removeStale { $0 == "aws-stg" ? .unknown : .stopped }
@@ -103,8 +106,8 @@ final class SplitDNSTests: XCTestCase {
                         try? String(contentsOfFile: resolver, encoding: .utf8))
             return CommandResult(code: 0, output: "")
         }
-        // Installed before wg-quick runs, so PostUp hooks can resolve the tunnel's domains.
-        XCTAssertEqual(received?.resolver, "# Managed by Archway for tunnel aws-prd\nnameserver 10.1.0.2\n")
+        // Not yet installed while wg-quick resolves the peer endpoints.
+        XCTAssertNotEqual(received?.resolver, "# Managed by Archway for tunnel aws-prd\nnameserver 10.1.0.2\n")
         XCTAssertEqual(up.code, 0)
         XCTAssertEqual(received?.path, runtime.appendingPathComponent("aws-prd.conf").path)
         XCTAssertEqual(received?.contents, "[Interface]\n")
@@ -118,9 +121,23 @@ final class SplitDNSTests: XCTestCase {
         _ = runWGQuick("down", path: path, runtimeDirectory: runtime, resolvers: resolvers,
                        status: { _ in .stopped }) { _ in CommandResult(code: 1, output: "") }
         XCTAssertFalse(FileManager.default.fileExists(atPath: resolver))
+    }
 
-        _ = runWGQuick("up", path: path, runtimeDirectory: runtime, resolvers: resolvers,
-                       status: { _ in .stopped }) { _ in CommandResult(code: 1, output: "PostUp failed") }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: resolver))
+    func testRejectedConnectLeavesActiveResolversAlone() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let resolverDirectory = root.appendingPathComponent("resolver")
+        try FileManager.default.createDirectory(at: resolverDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("aws-prd.conf").path
+        try "[Interface]\nDNS = 10.1.0.3, prd.example.dev\n".write(toFile: path, atomically: true, encoding: .utf8)
+        let resolvers = ResolverFiles(directory: resolverDirectory)
+        resolvers.install(SplitDNS(servers: ["prd.example.dev": ["10.1.0.2"]]), tunnel: "aws-prd")
+        let resolver = resolverDirectory.appendingPathComponent("prd.example.dev").path
+        let before = try String(contentsOfFile: resolver, encoding: .utf8)
+
+        _ = runWGQuick("up", path: path, runtimeDirectory: root.appendingPathComponent("runtime"), resolvers: resolvers,
+                       status: { _ in .running("utun4") }) { _ in CommandResult(code: 1, output: "already exists") }
+
+        XCTAssertEqual(try String(contentsOfFile: resolver, encoding: .utf8), before)
     }
 }

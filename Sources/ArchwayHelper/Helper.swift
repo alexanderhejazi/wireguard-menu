@@ -74,14 +74,13 @@ func runWGQuick(_ command: String, path: String, runtimeDirectory: URL, resolver
         return CommandResult(code: -1, output: "Could not prepare \(tunnel.name).conf: \(error.localizedDescription)")
     }
     defer { try? FileManager.default.removeItem(at: copy) }
-    if command == TunnelAction.up.rawValue {
+    let result = run(copy.path)
+    // After up, because wg-quick resolves peer endpoints during up, possibly in the tunnel's own domains.
+    if command == TunnelAction.up.rawValue, result.code == 0 {
         // A stopped tunnel's leftover resolver would otherwise make this tunnel skip that domain.
         resolvers.removeStale { status(Tunnel(path: "/" + $0 + ".conf")) }
-        // Before up, as wg-quick sets DNS, so PostUp hooks can resolve the tunnel's domains.
         resolvers.install(dns, tunnel: tunnel.name)
-    }
-    let result = run(copy.path)
-    if status(tunnel) == .stopped, command == TunnelAction.down.rawValue || result.code != 0 {
+    } else if command == TunnelAction.down.rawValue, status(tunnel) == .stopped {
         resolvers.remove(tunnel: tunnel.name)
     }
     return result

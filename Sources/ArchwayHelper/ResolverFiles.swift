@@ -38,7 +38,9 @@ struct ResolverFiles: Sendable {
     private func owners() -> [(URL, String)] {
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         return files.compactMap { file in
-            guard let first = (try? String(contentsOf: file, encoding: .utf8))?
+            // Symlinks belong to whoever created them, even when they point at one of these files.
+            guard (try? FileManager.default.attributesOfItem(atPath: file.path))?[.type] as? FileAttributeType == .typeRegular,
+                  let first = (try? String(contentsOf: file, encoding: .utf8))?
                 .split(separator: "\n", maxSplits: 1).first,
                   first.hasPrefix(Self.marker) else { return nil }
             return (file, String(first.dropFirst(Self.marker.count)))
